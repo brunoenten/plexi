@@ -44,7 +44,7 @@ plexi checks GitHub once a day for a new release and shows it in the top border;
 Rather do it by hand? Follow the [repository's setup](https://github.com/brunoenten/bruno-omarchy-addons#setup), then `sudo pacman -S plexi`. Or install a release's package directly:
 
 ```sh
-sudo pacman -U https://github.com/brunoenten/plexi/releases/download/v0.4.0/plexi-0.4.0-1-any.pkg.tar.zst
+sudo pacman -U https://github.com/brunoenten/plexi/releases/download/v0.5.0/plexi-0.5.0-1-any.pkg.tar.zst
 ```
 
 Each release also ships its `PKGBUILD`:

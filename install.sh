@@ -5,7 +5,7 @@
 #
 # On Arch/Omarchy it adds the bruno-omarchy-addons pacman repository and installs plexi from it,
 # so pacman -Syu keeps it up to date. Elsewhere it puts the single-file script in ~/.local/bin
-# (or $PLEXI_BIN). PLEXI_VERSION=0.4.0 pins a version (on Arch, the release's package).
+# (or $PLEXI_BIN). PLEXI_VERSION=0.5.0 pins a version (on Arch, the release's package).
 set -eu
 
 main() {
