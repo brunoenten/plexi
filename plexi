@@ -395,6 +395,27 @@ class Plex:
         part = item["Media"][0]["Part"][0]["key"]
         return self._url(part, {"X-Plex-Token": self.token})
 
+    def resource_url(self, key):
+        return self._url(key, {"X-Plex-Token": self.token})
+
+    def download(self, key, dest, timeout=30):
+        """Write a Plex resource (e.g. an external subtitle) to dest."""
+        url = self.resource_url(key)
+        req = urllib.request.Request(url, headers=self.headers)
+        started = time.monotonic()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as out:
+                status = getattr(resp, "status", 200)
+                shutil.copyfileobj(resp, out)
+        except urllib.error.HTTPError as e:
+            log.warning("GET %s → HTTP %s", redact(url), e.code)
+            raise PlexError(f"HTTP {e.code} fetching subtitle") from e
+        except (urllib.error.URLError, OSError, HTTPException, ValueError) as e:
+            reason = getattr(e, "reason", None) or e
+            log.warning("GET %s ✗ %s", redact(url), reason)
+            raise PlexError(f"can't fetch subtitle: {reason}") from e
+        log.info("GET %s → %s in %.0fms", redact(url), status, (time.monotonic() - started) * 1000)
+
     def scrobble(self, rating_key, watched=True):
         path = "/:/scrobble" if watched else "/:/unscrobble"
         self.call(path, identifier="com.plexapp.plugins.library", key=rating_key)
@@ -1035,12 +1056,75 @@ def detect_passthrough(only=None):
 FRAME_RATES = {"24p": 23.976, "ntsc": 29.97, "pal": 25.0, "50p": 50.0, "60p": 59.94}
 
 
+def media_part(media):
+    return (media.get("Part") or [{}])[0]
+
+
 def video_stream(media):
     """The video stream of a Plex media, {} if it has none, or None if streams weren't loaded."""
-    streams = (media.get("Part") or [{}])[0].get("Stream")
+    streams = media_part(media).get("Stream")
     if streams is None:
         return None
     return next((s for s in streams if s.get("streamType") == 1), {})
+
+
+def subtitle_streams(media):
+    """Subtitle streams on a media part, or None if streams weren't loaded."""
+    streams = media_part(media).get("Stream")
+    if streams is None:
+        return None
+    return [s for s in streams if s.get("streamType") == 3]
+
+
+def subtitle_label(stream):
+    label = stream.get("displayTitle") or stream.get("language") or stream.get("languageCode") or "unknown"
+    if stream.get("key"):
+        label += " external"
+    if stream.get("forced"):
+        label += " forced"
+    if stream.get("hearingImpaired"):
+        label += " SDH"
+    return label
+
+
+def stage_external_subs(plex, media):
+    """Download sidecar subtitles for mpv.
+
+    Returns (mpv args, sid to select or None, temp paths to delete after playback).
+    The Plex-selected external track is staged first so `--sid` can point at it.
+    """
+    streams = subtitle_streams(media)
+    if not streams:
+        return [], None, []
+    external = [s for s in streams if s.get("key")]
+    if not external:
+        return [], None, []
+    selected = next((s for s in streams if s.get("selected")), None)
+    ordered = sorted(external, key=lambda s: 0 if s is selected or s.get("selected") else 1)
+    args, temps = [], []
+    try:
+        for stream in ordered:
+            ext = (stream.get("format") or stream.get("codec") or "srt").lower()
+            if ext in ("", "none", "mov_text"):
+                ext = "srt"
+            fd, path = tempfile.mkstemp(prefix="plexi-sub-", suffix="." + ext)
+            os.close(fd)
+            temps.append(path)
+            plex.download(stream["key"], path)
+            args.append(f"--sub-file={path}")
+            log.info("sub: staged %s (%s)", subtitle_label(stream), redact(plex.resource_url(stream["key"])))
+    except PlexError:
+        for path in temps:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        raise
+    sid = None
+    if selected and selected.get("key"):
+        # embedded tracks come first in mpv; our staged files follow in order
+        sid = sum(1 for s in streams if not s.get("key")) + 1
+    return args, sid, temps
 
 
 def video_info(media):
@@ -1226,6 +1310,17 @@ class Player(threading.Thread):
     def run(self):
         plex, item = self.app.plex, self.node.data
         sock = os.path.join(tempfile.gettempdir(), f"plexi-{os.getpid()}-{item['ratingKey']}.sock")
+        temps = []
+        try:
+            self._play(plex, item, sock, temps)
+        finally:
+            for path in temps:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+    def _play(self, plex, item, sock, temps):
         try:
             url = plex.stream_url(item)
         except (KeyError, IndexError):
@@ -1248,7 +1343,10 @@ class Player(threading.Thread):
         media = (item.get("Media") or [{}])[0]
         if video_stream(media) is None:
             try:
-                media = ((plex.metadata(item["ratingKey"]) or {}).get("Media") or [media])[0]
+                detailed = plex.metadata(item["ratingKey"]) or {}
+                media = (detailed.get("Media") or [media])[0]
+                if detailed:
+                    item = {**item, **detailed}
             except PlexError:
                 pass
         hdr, fps = video_info(media)
@@ -1260,7 +1358,7 @@ class Player(threading.Thread):
             cmd.append("--video-sync=display-resample")
         if hdr and self.app.hdr:
             # Hyprland switches the output to HDR for a fullscreen window that asks for it,
-            # using the film's own mastering metadata
+            # using the film's mastering metadata
             cmd += ["--vo=gpu-next", "--target-colorspace-hint=yes", "--target-colorspace-hint-mode=source"]
         log.info(
             "video: %s%s%s",
@@ -1280,6 +1378,21 @@ class Player(threading.Thread):
             log.info("audio: %s → %s via %s (passthrough %s)", route, audio.device, audio.sink, ",".join(audio.codecs))
         else:
             log.info("audio: decoded (no passthrough)")
+
+        try:
+            sub_args, sid, staged = stage_external_subs(plex, media)
+        except PlexError as e:
+            self.app.restore_display()
+            self.app.events.put(("error", str(e)))
+            return
+        temps.extend(staged)
+        cmd += sub_args
+        if sid is not None:
+            cmd.append(f"--sid={sid}")
+        if sub_args:
+            labels = [subtitle_label(s) for s in subtitle_streams(media) or [] if s.get("key")]
+            log.info("sub: %s%s", ", ".join(labels), f" (sid {sid})" if sid else "")
+
         cmd += ["--", url]
         if self.stopped:
             log.info("superseded before mpv started: %s", self.title)
@@ -2053,6 +2166,16 @@ class App:
         if node.leaf and audio:
             route = audio.plan(media)[1]
             lines.append([("audio  ", T.fg("dark_foreground")), (f"{route} → {audio.device}", dim)])
+        subs = subtitle_streams(media) if node.leaf else None
+        if subs:
+            chosen = next((s for s in subs if s.get("selected")), None)
+            labels = []
+            for stream in ([chosen] if chosen else []) + [s for s in subs if s is not chosen]:
+                label = subtitle_label(stream)
+                if stream is chosen:
+                    label += " · on"
+                labels.append(label)
+            lines.append([("subs   ", T.fg("dark_foreground")), (" · ".join(labels[:4]), dim)])
         return lines
 
     def empty_panel(self):

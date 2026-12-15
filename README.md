@@ -28,6 +28,7 @@ Browse your libraries as a tree — **library → show → season → episode** 
 - Switches the display to HDR for HDR titles, passing the film's metadata through, and matches the refresh rate to the frame rate
 - Unwatched `●` / in-progress `◐` markers, detail pane with summary and media info
 - Movie/show posters and episode stills in the detail pane, loaded in the background and cached in memory
+- External (sidecar) subtitles downloaded for mpv, with the Plex-selected track enabled
 - Incremental search across everything you've loaded
 
 ## Install
@@ -145,6 +146,10 @@ plexi log
 ```
 
 Set `PLEXI_DEBUG=1` for extra detail, such as which IP each connection used.
+
+## Subtitles
+
+Embedded subtitle tracks ride along in the file. External (sidecar) ones — `.srt` files next to the video that Plex has indexed — are downloaded from the server and handed to mpv when you press play. The track selected in Plex is turned on automatically; cycle tracks with mpv's usual subtitle keys (`j` / `J` by default).
 
 ## Notes
 
